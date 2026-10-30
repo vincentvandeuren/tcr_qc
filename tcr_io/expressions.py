@@ -46,7 +46,8 @@ def to_imgt(
     if split_on_character is None:
         split_on_character = ""
     if fix_dv:
-        gene_col = gene_col.str.replace(r"(TRAV\d+(?:-\d+)?)[\\/]?DV", "${1}/DV")
+        # remaps -DV -> /DV or \DV -> /DV
+        gene_col = gene_col.str.replace(r"(TRAV\d+(?:-\d+)?)[-\\/]?DV", "${1}/DV") 
 
     return _map_gene_alias(gene_col, split_on_character)
 
