@@ -148,44 +148,49 @@ class DatasetIngester:
         pbar = tqdm(repertoires.items(), desc="Reading repertoires")
 
         for repertoire_id, files in pbar:
-            df = self.reader.run(files).with_columns(
-                pl.lit(repertoire_id).alias("repertoire_id"),
-                assign_locus(),                          # partition key; unknown/mismatch -> _unassigned
-            ).pipe(                                       # locus-aware quality filter ->
-                self.filter_set.run                      # filter_reason (null == passed)
-            )
+            try:
+                df = self.reader.run(files).with_columns(
+                    pl.lit(repertoire_id).alias("repertoire_id"),
+                    assign_locus(),                          # partition key; unknown/mismatch -> _unassigned
+                ).pipe(                                       # locus-aware quality filter ->
+                    self.filter_set.run                      # filter_reason (null == passed)
+                )
 
-            safe_id = layout.safe_repertoire_name(repertoire_id)
-            written: set = set()
-            partition = pl.PartitionBy(
-                # One base for the whole dataset: the repertoire is the leaf filename now, not a
-                # directory level, so polars is told where the tree starts and the provider says
-                # where each file lands. (polars enforces that the provider's path start here.)
-                str(self.store(layout.PROCESSED_DIR).path()), key=["locus"], include_key=False,
-                file_path_provider=self._locus_file_provider(repertoire_id, written),
-            )
-            clonotype_id = pl.int_range(pl.len(), dtype=pl.UInt32).over("locus")
+                safe_id = layout.safe_repertoire_name(repertoire_id)
+                written: set = set()
+                partition = pl.PartitionBy(
+                    # One base for the whole dataset: the repertoire is the leaf filename now, not a
+                    # directory level, so polars is told where the tree starts and the provider says
+                    # where each file lands. (polars enforces that the provider's path start here.)
+                    str(self.store(layout.PROCESSED_DIR).path()), key=["locus"], include_key=False,
+                    file_path_provider=self._locus_file_provider(repertoire_id, written),
+                )
+                clonotype_id = pl.int_range(pl.len(), dtype=pl.UInt32).over("locus")
 
-            if df.collect_schema().get("cell_id") == pl.List(pl.Utf8):
-                # single-cell: collect ONCE, then both artifacts share this row order / id assignment
-                grouped = df.collect(engine="streaming").with_columns(clonotype_id=clonotype_id)
-                grouped.select([*s.REPERTOIRE.keys(), "locus"]).write_parquet(partition)
+                if df.collect_schema().get("cell_id") == pl.List(pl.Utf8):
+                    # single-cell: collect ONCE, then both artifacts share this row order / id assignment
+                    grouped = df.collect(engine="streaming").with_columns(clonotype_id=clonotype_id)
+                    grouped.select([*s.REPERTOIRE.keys(), "locus"]).write_parquet(partition)
 
-                # lazy: meta/clone_to_cell exists only for single-cell (write() mkdir -p's it)
-                self.store(layout.CLONE_TO_CELL, repertoire_id=safe_id).write(
-                    grouped.select("repertoire_id", "locus", "clonotype_id", "cell_id")
-                           .explode("cell_id"))
-            else:
-                # bulk: fully streamed single sink; clonotype_id numbered within each locus partition
-                (df.with_columns(clonotype_id=clonotype_id)
-                   .select([*s.REPERTOIRE.keys(), "locus"])
-                   .sink_parquet(partition))
+                    # lazy: meta/clone_to_cell exists only for single-cell (write() mkdir -p's it)
+                    self.store(layout.CLONE_TO_CELL, repertoire_id=safe_id).write(
+                        grouped.select("repertoire_id", "locus", "clonotype_id", "cell_id")
+                            .explode("cell_id"))
+                else:
+                    # bulk: fully streamed single sink; clonotype_id numbered within each locus partition
+                    (df.with_columns(clonotype_id=clonotype_id)
+                    .select([*s.REPERTOIRE.keys(), "locus"])
+                    .sink_parquet(partition))
 
-            present |= written
+                present |= written
 
-            # update pbar with reader
-            pbar.set_postfix_str(
-                f"Reader: {self.reader.name}, {"+".join(sorted(written - {UNASSIGNED}))}")
+                # update pbar with reader
+                pbar.set_postfix_str(
+                    f"Reader: {self.reader.name}, {"+".join(sorted(written - {UNASSIGNED}))}")
+            except Exception as e:
+                logger.error(f"Error processing repertoire {repertoire_id}, files: {[f.name for f in files]}: {e}")
+                print(f"Error processing repertoire {repertoire_id}, files: {[f.name for f in files]}: {e}")
+                raise e
 
         present.discard(UNASSIGNED)
         return present
