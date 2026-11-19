@@ -113,17 +113,18 @@ class ReplacingDictMapper(BaseMapper):
     
 
 class RegexMapper(BaseMapper):
-    def __init__(self, pattern:Union[str, re.Pattern], group:Union[int, List[int]]=1):
+    def __init__(self, pattern:Union[str, re.Pattern], group:Union[int, List[int]]=1, join_char:str="+"):
         if isinstance(pattern, str):
             pattern = re.compile(pattern)
         self.pattern = pattern
         self.group = group
+        self.join_char = join_char
 
     def _extract_group(self, m):
         if isinstance(self.group, int):
             return m.group(self.group)
         else:
-            return "+".join([m.group(g) if m.group(g) is not None else "" for g in self.group])
+            return self.join_char.join([m.group(g) if m.group(g) is not None else "" for g in self.group])
         
     def test(self, dir:Path):
         self._explain_groups()
