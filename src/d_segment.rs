@@ -7,75 +7,46 @@ use crate::genes_imgt::{IMGT_HUMAN_TRBD, IMGT_MOUSE_TRBD, Organism};
 /// Shortest D match accepted: MiXCR requires a D alignment score of 25 at +5 per match.
 const MIN_D_LEN: usize = 5;
 
-/// One unique substring of a D allele extended with its P segments, rc(D) + D + rc(D), at the
-/// placement that explains it with the fewest deletions, then the fewest P-nucleotides.
+/// One unique substring of a D allele, at the placement that explains it with the fewest deletions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DGeneSubstring {
     pub substring: String,
     pub length: u16,
-    /// D bases deleted at the 5' and 3' end (0 at an end with P-nucleotides)
+    /// D bases deleted at the 5' and 3' end
     pub n_d0: u16,
     pub n_d1: u16,
-    /// P-nucleotides at the 5' and 3' end
-    pub n_p0: u16,
-    pub n_p1: u16,
     /// Bit i is set when the substring occurs in allele i of the organism's D list
     pub alleles: u32,
 }
 
 impl DGeneSubstring {
-    /// Lower is better between matches of equal length: fewest deletions, then fewest P.
-    fn rank(&self) -> (u16, u16) {
-        (self.n_d0 + self.n_d1, self.n_p0 + self.n_p1)
+    /// Lower is better between matches of equal length: fewest deletions.
+    fn rank(&self) -> u16 {
+        self.n_d0 + self.n_d1
     }
 
     /// Order between placements of the same substring.
-    fn placement_key(&self) -> (u16, u16, u16, u16) {
-        let (deletions, p) = self.rank();
-        (deletions, p, self.n_d0, self.n_d1)
+    fn placement_key(&self) -> (u16, u16, u16) {
+        (self.rank(), self.n_d0, self.n_d1)
     }
 }
 
-fn reverse_complement(s: &str) -> String {
-    s.bytes()
-        .rev()
-        .map(|b| match b {
-            b'a' => 't',
-            b't' => 'a',
-            b'c' => 'g',
-            b'g' => 'c',
-            other => other as char,
-        })
-        .collect()
-}
-
-/// All substrings of rc(D) + D + rc(D) of at least MIN_D_LEN that overlap D itself, so that
-/// P-nucleotides can extend an untrimmed end but a match inside a flank (an inverted D) is not
-/// indexed. A match may hold at most as many P-nucleotides as germline D bases. A substring
-/// found at several placements or in several alleles keeps the best placement and the union of
-/// the alleles.
+/// All substrings of each D allele of at least MIN_D_LEN. P-nucleotides are not part of the
+/// index: D is placed on germline bases only, and P is annotated afterwards. A substring found at
+/// several placements or in several alleles keeps the best placement and the union of the alleles.
 fn build_unique_substrings(alleles: &[(&str, &str)]) -> Vec<DGeneSubstring> {
     assert!(alleles.len() <= 32, "allele mask holds at most 32 D alleles");
     let mut best_by_sub: HashMap<String, DGeneSubstring> = HashMap::new();
 
     for (bit, (_, d)) in alleles.iter().enumerate() {
         let l = d.len();
-        let rc = reverse_complement(d);
-        let extended = format!("{rc}{d}{rc}");
-        for start in 0..2 * l {
-            for end in (start + MIN_D_LEN).max(l + 1)..=3 * l {
-                let p = l.saturating_sub(start) + end.saturating_sub(2 * l);
-                let germline = end.min(2 * l) - start.max(l);
-                if p > germline {
-                    continue;
-                }
+        for start in 0..l {
+            for end in (start + MIN_D_LEN)..=l {
                 let cand = DGeneSubstring {
-                    substring: extended[start..end].to_string(),
+                    substring: d[start..end].to_string(),
                     length: (end - start) as u16,
-                    n_d0: start.saturating_sub(l) as u16,
-                    n_d1: (2 * l).saturating_sub(end) as u16,
-                    n_p0: l.saturating_sub(start) as u16,
-                    n_p1: end.saturating_sub(2 * l) as u16,
+                    n_d0: start as u16,
+                    n_d1: (l - end) as u16,
                     alleles: 1 << bit,
                 };
                 match best_by_sub.entry(cand.substring.clone()) {
@@ -150,7 +121,7 @@ pub struct DMatch {
 
 /// Fast single-pass search using Aho–Corasick:
 /// - Longest match
-/// - If tied, fewest deletions (n_d0 + n_d1), then fewest P-nucleotides (n_p0 + n_p1)
+/// - If tied, fewest deletions (n_d0 + n_d1)
 /// - Matches still tied, at any position, pool their alleles; the first one gives the position
 pub fn find_best_d_segment(organism: Organism, non_templated: &str) -> Option<DMatch> {
     let idx: &'static AcIndex = match organism {

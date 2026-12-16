@@ -9,7 +9,7 @@ import polars as pl
 
 
 FEATURES = [
-    "n_v_trim", "n_vd_trim", "n_vj_trim", "n_j_trim",
+    "n_v_trim", "n_d5_trim", "n_d3_trim", "n_j_trim",
     "n_v_p", "n_d5_p", "n_d3_p", "n_j_p",
     "n_vd_ins", "n_dj_ins", "n_vj_ins", "n_trims", "n_p", "n_ins",
     "cdr3_end", "frac_untemplated",
@@ -41,9 +41,11 @@ def moment_aggs(col: str) -> list[pl.Expr]:
 
 def clone_features(df: pl.LazyFrame) -> pl.LazyFrame:
     """Per-clone reference points and V(D)J features, next to the input columns."""
-    # Trimmed points include P-nucleotides, so they can lie past the germline points: germline minus
-    # trimmed is deletions when positive and P-nucleotides when negative. Int32 keeps those
-    # differences from wrapping around. D fields are null without a D.
+    # Reference points follow MiXCR: trimmed points include P-nucleotides, so they can lie past the
+    # germline points. An end has either deletions or P (P only on untrimmed ends), so one signed
+    # difference per end holds both: deletions when positive, P-nucleotides when negative. P are
+    # exact palindromes of the clonotype's own end bases. Int32 keeps those differences from
+    # wrapping around. D fields are null without a D.
     refpoint_fields = [
         "v_end_trimmed", "d_begin_trimmed", "d_end_trimmed", "j_begin_trimmed",
         "v_end", "d_begin", "d_end", "j_begin", "cdr3_end",
@@ -62,9 +64,9 @@ def clone_features(df: pl.LazyFrame) -> pl.LazyFrame:
     ).with_columns(
         n_v_trim = (pl.col("v_end") - pl.col("v_end_trimmed")).clip(lower_bound=0),
         n_v_p = (pl.col("v_end_trimmed") - pl.col("v_end")).clip(lower_bound=0),
-        n_vd_trim = (pl.col("d_begin_trimmed") - pl.col("d_begin")).clip(lower_bound=0),
+        n_d5_trim = (pl.col("d_begin_trimmed") - pl.col("d_begin")).clip(lower_bound=0),
         n_d5_p = (pl.col("d_begin") - pl.col("d_begin_trimmed")).clip(lower_bound=0),
-        n_vj_trim = (pl.col("d_end") - pl.col("d_end_trimmed")).clip(lower_bound=0),
+        n_d3_trim = (pl.col("d_end") - pl.col("d_end_trimmed")).clip(lower_bound=0),
         n_d3_p = (pl.col("d_end_trimmed") - pl.col("d_end")).clip(lower_bound=0),
         n_j_trim = (pl.col("j_begin_trimmed") - pl.col("j_begin")).clip(lower_bound=0),
         n_j_p = (pl.col("j_begin") - pl.col("j_begin_trimmed")).clip(lower_bound=0),
@@ -76,7 +78,7 @@ def clone_features(df: pl.LazyFrame) -> pl.LazyFrame:
         germline_len = pl.min_horizontal("d_end", "d_end_trimmed") - pl.max_horizontal("d_begin", "d_begin_trimmed"),
     ).with_columns(
         # sum_horizontal skips nulls (no D), so rows without points must be kept null explicitly
-        n_trims = pl.when(has_points).then(pl.sum_horizontal("n_v_trim", "n_vd_trim", "n_vj_trim", "n_j_trim")),
+        n_trims = pl.when(has_points).then(pl.sum_horizontal("n_v_trim", "n_d5_trim", "n_d3_trim", "n_j_trim")),
         n_p = pl.when(has_points).then(pl.sum_horizontal("n_v_p", "n_d5_p", "n_d3_p", "n_j_p")),
         n_ins = pl.when(has_points).then(pl.sum_horizontal("n_vd_ins", "n_dj_ins", "n_vj_ins")),
     ).with_columns(
@@ -116,7 +118,7 @@ def d_counts(clones: pl.DataFrame) -> pl.DataFrame:
         clones.filter(pl.col("v_end_trimmed").is_not_null())
         .group_by(
             "d_call", "germline_len",
-            pl.col("n_vd_trim").alias("d5_del"), pl.col("n_vj_trim").alias("d3_del"),
+            pl.col("n_d5_trim").alias("d5_del"), pl.col("n_d3_trim").alias("d3_del"),
             pl.col("n_d5_p").alias("d5_p"), pl.col("n_d3_p").alias("d3_p"),
         )
         .agg(n_clones=pl.len(), n_reads=pl.col("duplicate_count").sum())
@@ -127,7 +129,8 @@ def d_counts(clones: pl.DataFrame) -> pl.DataFrame:
 @dataclass
 class VdjStatisticsSummary(BaseOperation):
     name = "vdj_statistics_summary"
-    version = "0.4"     # v0.4: removed quantiles; raw per-value counts (vdj_statistics_counts) and D call counts (vdj_statistics_d_counts)
+    version = "0.5"     # v0.5: P-nucleotides annotated after V/D/J are placed on germline bases: exact palindromes of the clonotype's own end bases, untrimmed ends only, within the insertion (even split when both ends claim it); D index without P flanks; n_vd_trim/n_vj_trim renamed n_d5_trim/n_d3_trim
+    # v0.4: removed quantiles; raw per-value counts (vdj_statistics_counts) and D call counts (vdj_statistics_d_counts)
     # v0.3: V/J/D ends by score or exact match with P-nucleotides; deletions, P and insertions split (n_*_p, n_vj_ins); D features null without a D
     # v0.2: TRB D-features changed — the Rust D-index no longer pools TRD D-genes into TRB
     description = "Generates a report summarizing inferred likely VDJ trimming and insertion metrics across repertoires."

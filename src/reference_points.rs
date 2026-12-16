@@ -1,38 +1,9 @@
-use crate::d_segment::{find_best_d_segment};
+use crate::d_segment::find_best_d_segment;
 use crate::genes_imgt::{Organism, TcrChain, IMGT_REF};
-
-fn reverse(x:&str) -> String {
-    let reversed_str : String = x.chars().rev().collect();
-    reversed_str
-}
-
-fn get_overlapping_segment(a:&str, b:&str, from_back:bool) -> String{
-    if from_back {
-        let rev_common : String = a
-            .chars()
-            .rev()
-            .zip(b.chars().rev())
-            .take_while(|(a,b)| a==b)
-            .map(|x| x.0)
-            .collect();
-        rev_common.chars().rev().collect()
-        
-    } else {
-        let common: String = a
-            .chars()
-            .zip(b.chars())
-            .take_while(|(a,b)| a==b)
-            .map(|(c,_)| c)
-            .collect();
-        common
-    }
-}
 
 // MiXCR's V/J alignment scores (KAligner2 defaults)
 const MATCH: i32 = 10;
 const MISMATCH: i32 = -19;
-/// Longest P segment considered after V and before J (repseqio's GermlinePRegionSize).
-const MAX_P: usize = 20;
 
 fn complement(b: u8) -> u8 {
     match b {
@@ -45,7 +16,8 @@ fn complement(b: u8) -> u8 {
 }
 
 /// Length of the best-scoring ungapped prefix of `query` against `reference` (the first maximum),
-/// so an isolated mismatch is crossed when enough matches follow it. None if nothing scores.
+/// so an isolated mismatch (a SNP or sequencing error) is crossed when enough matches follow it.
+/// None if nothing scores.
 fn best_prefix_len(query: impl Iterator<Item = u8>, reference: impl Iterator<Item = u8>) -> Option<usize> {
     let (mut score, mut best, mut best_len) = (0, 0, 0);
     for (i, (q, r)) in query.zip(reference).enumerate() {
@@ -58,23 +30,32 @@ fn best_prefix_len(query: impl Iterator<Item = u8>, reference: impl Iterator<Ite
     (best_len > 0).then_some(best_len)
 }
 
-/// Where V ends in the junction. The reference is V followed by its P segment, the reverse
-/// complement of V's last bases (repseqio's VRegionWithP), so P-nucleotides count as V.
-fn v_end_trimmed(junction: &[u8], v: &[u8]) -> Option<usize> {
-    let v_with_p = v.iter().copied().chain(v.iter().rev().take(MAX_P).map(|&b| complement(b)));
-    best_prefix_len(junction.iter().copied(), v_with_p)
+/// Exact P-stretch at a segment end: the number of bases, read outwards from the end, that are the
+/// reverse complement of the segment's own bases (as they appear in the junction) read inwards
+/// from the same end. Stops at the first mismatch, at `limit`, or when the segment runs out.
+fn p_len<'a>(outward: impl Iterator<Item = &'a u8>, inward: impl Iterator<Item = &'a u8>, limit: usize) -> usize {
+    outward
+        .zip(inward)
+        .take(limit)
+        .take_while(|(o, i)| **o == complement(**i))
+        .count()
 }
 
-/// Where J begins in the junction, comparing from the end. Read backwards, the reference is J
-/// followed by its P segment (the reverse complement of J's first bases).
-fn j_begin_trimmed(junction: &[u8], j: &[u8]) -> Option<usize> {
-    let j_with_p_rev = j.iter().rev().copied().chain(j.iter().take(MAX_P).map(|&b| complement(b)));
-    Some(junction.len() - best_prefix_len(junction.iter().rev().copied(), j_with_p_rev)?)
+/// Shares one insertion of `len` bases between the P claims of its left (`a`) and right (`b`)
+/// end. Each claim is at most `len`; when together they exceed it, the contested bases are split
+/// evenly, an odd one going to the left end.
+fn split_claims(a: usize, b: usize, len: usize) -> (usize, usize) {
+    if a + b <= len {
+        return (a, b);
+    }
+    let contested = a + b - len;
+    (a - contested + contested.div_ceil(2), b - contested + contested / 2)
 }
 
-/// Positions in the junction. Trimmed points include P-nucleotides, so they can lie past the
-/// germline points; germline points (`v_end`, `d_begin`, `d_end`, `j_begin`) can lie outside the
-/// junction. D fields are `None` without a D.
+/// Positions in the junction, following MiXCR's reference points: trimmed points include
+/// P-nucleotides, so they can lie past the germline points (`VPSegment = {VEnd:VEndTrimmed}`);
+/// germline points (`v_end`, `d_begin`, `d_end`, `j_begin`) can lie outside the junction.
+/// D fields are `None` without a D.
 pub struct ReferencePoints {
     pub v_end_trimmed: usize,
     pub d_begin_trimmed: Option<usize>,
@@ -89,55 +70,81 @@ pub struct ReferencePoints {
     pub d_call: Option<&'static str>,
 }
 
+/// 1. V and J are placed on germline bases (scored, so SNPs are crossed); overlapping V and J meet
+///    at the midpoint. 2. For TRB, D is placed in between on exact germline substrings.
+/// 3. P-nucleotides are annotated on untrimmed ends only: the exact reverse complement of the
+///    clonotype's own end bases, up to the first mismatch and within the insertion; claims from
+///    both ends of one insertion are split evenly. 4. Trimmed points move outwards by their P.
 pub fn determine_reference_points(organism: Organism, junction: &str, v_call: &str, j_call: &str) -> Option<ReferencePoints> {
     let v = IMGT_REF.get(&organism)?.get(v_call)?;
     let j = IMGT_REF.get(&organism)?.get(j_call)?;
+    let seq = junction.as_bytes();
+    let v_ref = v.cdr3_sequence_nt.as_bytes();
+    let j_ref = j.cdr3_sequence_nt.as_bytes();
 
-    let v_end_trimmed = v_end_trimmed(junction.as_bytes(), v.cdr3_sequence_nt.as_bytes())?;
-    let j_begin_trimmed = j_begin_trimmed(junction.as_bytes(), j.cdr3_sequence_nt.as_bytes())?;
+    let v_end_g = best_prefix_len(seq.iter().copied(), v_ref.iter().copied())?;
+    let j_begin_g = seq.len() - best_prefix_len(seq.iter().rev().copied(), j_ref.iter().rev().copied())?;
 
-    let cdr3_end = junction.len();
-    let v_end = v.cdr3_sequence_nt.len() as isize;
-    let j_begin = cdr3_end as isize - j.cdr3_sequence_nt.len() as isize;
-
-    // edge case: if trimmed V and J overlap, decide on a middle point
-    let (v_end_trimmed, j_begin_trimmed) = if v_end_trimmed > j_begin_trimmed {
-        let middle = (v_end_trimmed + j_begin_trimmed) / 2;
+    // edge case: if V and J overlap, decide on a middle point
+    let (v_end_g, j_begin_g) = if v_end_g > j_begin_g {
+        let middle = (v_end_g + j_begin_g) / 2;
         (middle, middle)
     } else {
-        (v_end_trimmed, j_begin_trimmed)
+        (v_end_g, j_begin_g)
     };
+
+    let cdr3_end = seq.len();
+    let v_end = v_ref.len() as isize;
+    let j_begin = cdr3_end as isize - j_ref.len() as isize;
+    let v_untrimmed = v_end_g == v_ref.len();
+    let j_untrimmed = cdr3_end - j_begin_g == j_ref.len();
+
+    // P claims, each limited by its insertion
+    let v_p = |limit: usize| if v_untrimmed { p_len(seq[v_end_g..].iter(), seq[..v_end_g].iter().rev(), limit) } else { 0 };
+    let j_p = |limit: usize| if j_untrimmed { p_len(seq[..j_begin_g].iter().rev(), seq[j_begin_g..].iter(), limit) } else { 0 };
 
     let d = match v.chain {
-        TcrChain::TRB => find_best_d_segment(organism, &junction[v_end_trimmed..j_begin_trimmed]),
+        TcrChain::TRB => find_best_d_segment(organism, &junction[v_end_g..j_begin_g]),
         _ => None,
     };
-    let (d_begin_trimmed, d_end_trimmed, d_begin, d_end, d_call) = match d {
+
+    match d {
         Some(d) => {
-            let begin = v_end_trimmed + d.start;
-            let end = begin + d.entry.length as usize;
-            // germline D ends: deletions lie outside the match, P-nucleotides inside it
-            let germline_begin = begin as isize - d.entry.n_d0 as isize + d.entry.n_p0 as isize;
-            let germline_end = end as isize + d.entry.n_d1 as isize - d.entry.n_p1 as isize;
-            (Some(begin), Some(end), Some(germline_begin), Some(germline_end), Some(d.d_call))
+            let d_begin_g = v_end_g + d.start;
+            let d_end_g = d_begin_g + d.entry.length as usize;
+            let (vd_len, dj_len) = (d_begin_g - v_end_g, j_begin_g - d_end_g);
+            let d5_p = if d.entry.n_d0 == 0 { p_len(seq[..d_begin_g].iter().rev(), seq[d_begin_g..d_end_g].iter(), vd_len) } else { 0 };
+            let d3_p = if d.entry.n_d1 == 0 { p_len(seq[d_end_g..].iter(), seq[d_begin_g..d_end_g].iter().rev(), dj_len) } else { 0 };
+            let (v_p, d5_p) = split_claims(v_p(vd_len), d5_p, vd_len);
+            let (d3_p, j_p) = split_claims(d3_p, j_p(dj_len), dj_len);
+            Some(ReferencePoints {
+                v_end_trimmed: v_end_g + v_p,
+                d_begin_trimmed: Some(d_begin_g - d5_p),
+                d_end_trimmed: Some(d_end_g + d3_p),
+                j_begin_trimmed: j_begin_g - j_p,
+                v_end,
+                d_begin: Some(d_begin_g as isize - d.entry.n_d0 as isize),
+                d_end: Some(d_end_g as isize + d.entry.n_d1 as isize),
+                j_begin,
+                cdr3_end,
+                d_call: Some(d.d_call),
+            })
         }
-        None => (None, None, None, None, None),
-    };
-
-    Some(ReferencePoints {
-        v_end_trimmed,
-        d_begin_trimmed,
-        d_end_trimmed,
-        j_begin_trimmed,
-        v_end,
-        d_begin,
-        d_end,
-        j_begin,
-        cdr3_end,
-        d_call,
-    })
+        None => {
+            let vj_len = j_begin_g - v_end_g;
+            let (v_p, j_p) = split_claims(v_p(vj_len), j_p(vj_len), vj_len);
+            Some(ReferencePoints {
+                v_end_trimmed: v_end_g + v_p,
+                d_begin_trimmed: None,
+                d_end_trimmed: None,
+                j_begin_trimmed: j_begin_g - j_p,
+                v_end,
+                d_begin: None,
+                d_end: None,
+                j_begin,
+                cdr3_end,
+                d_call: None,
+            })
+        }
+    }
 }
-
-
-// fn main() {
-// }

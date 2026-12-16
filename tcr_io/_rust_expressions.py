@@ -29,9 +29,15 @@ def _determine_reference_points(junction: pl.Expr, v_call: pl.Expr, j_call: pl.E
     - j_begin: Int32, where the untrimmed germline J would start (negative before the junction)
     - cdr3_end: UInt32, junction length
     - d_call: String, AIRR-style D call (alleles sorted, comma-separated); null without D
-    Germline minus trimmed differences are deletions when positive and P-nucleotides when
-    negative. D is only searched for TRB. All fields are null when a gene is unknown or an input
-    is null.
+    Points follow MiXCR's reference points (VEnd/VEndTrimmed, ...). V and J are placed on germline
+    bases (scored, so a SNP is crossed); D (TRB only) on exact germline substrings of >= 5 nt.
+    P-nucleotides are then annotated on untrimmed ends only: the exact reverse complement of the
+    clonotype's own end bases, up to the first mismatch and within the insertion, split evenly
+    (odd base to the left end) when both ends of one insertion claim the same bases. Trimmed
+    points move outwards by their P, so per end germline minus trimmed is the number of deletions
+    when positive and of P-nucleotides when negative. Points are always ordered:
+    v_end_trimmed <= d_begin_trimmed <= d_end_trimmed <= j_begin_trimmed.
+    All fields are null when a gene is unknown or an input is null.
     organism: human or mouse
     """
     return register_plugin_function(
