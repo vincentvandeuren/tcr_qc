@@ -316,7 +316,7 @@ class Dataset:
         """The CDR3 similarity search over this dataset's index (`ConstructBazairrIndex`):
         `ds.query.hamming(q, 2, by="patient_id")`. Several datasets: `DatasetQuery([...])`. Cached,
         so the index partitions a query loads stay loaded for later calls."""
-        from .operations.construct_bazairr_index import import_bazairr
+        from .operations.bazairr import import_bazairr
         return import_bazairr().DatasetQuery(self)
 
     @cached_property
